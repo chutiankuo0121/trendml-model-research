@@ -1,0 +1,97 @@
+name: 私有行情读取校验
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: 准备独立读取环境
+        run: |
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/python" -m pip install --quiet --only-binary=:all: huggingface_hub==1.16.4 pyarrow==23.0.1
+
+      - name: 逐份下载并核对私有行情
+        env:
+          HF_TOKEN: ${{ secrets.HF_READ_TOKEN }}
+          DATASET: ${{ vars.HF_DATASET_ID }}
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          "$RUNNER_TEMP/check/bin/python" -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          import pyarrow.parquet as pq
+          from huggingface_hub import HfApi, hf_hub_download
+          from huggingface_hub.errors import HfHubHTTPError
+
+          # 只验证读取。所有文件固定到同一提交，任务结束前删除临时缓存。
+          repo = os.environ['DATASET']
+          if not repo or not os.environ.get('HF_TOKEN'):
+              sys.exit('缺少 HF_DATASET_ID 或 HF_READ_TOKEN')
+          stage = '读取私有库'
+          try:
+              api = HfApi()
+              info = api.dataset_info(repo)
+              if not info.private or not info.sha:
+                  sys.exit('目标须为已提交的私有数据集')
+              stage = '检查令牌权限'
+              try:
+                  api.auth_check(repo_id=repo, repo_type='dataset', write=True)
+              except HfHubHTTPError as error:
+                  if error.response.status_code not in (401, 403):
+                      raise
+                  print('未授予该数据集写权限')
+              else:
+                  print('::warning::令牌可写，建议换成仅允许读取此数据集的令牌')
+
+              with tempfile.TemporaryDirectory() as temp:
+                  def get(name):
+                      return Path(hf_hub_download(repo_id=repo, filename=name,
+                          repo_type='dataset', revision=info.sha, cache_dir=temp))
+
+                  stage = '核对清单'
+                  data = json.loads(get('manifest.json').read_bytes())
+                  fields = json.loads(get('schema.json').read_bytes())['fields']
+                  columns = [field['name'] for field in fields]
+                  names = {item.rfilename for item in info.siblings if item.rfilename.endswith('.parquet')}
+                  if not names or len(names) != data['contracts'] or data['trading_dates_with_any_gap']:
+                      sys.exit('数据集不完整')
+                  total = 0
+                  for item in data['files']:
+                      name = item['file']
+                      stage = '下载并核对 Parquet'
+                      if not re.fullmatch(r'bars/[A-Z]+99\.parquet', name):
+                          sys.exit('清单路径异常')
+                      names.remove(name)
+                      path = get(name)
+                      if hashlib.sha256(path.read_bytes()).hexdigest() != item['sha256']:
+                          sys.exit('文件校验和不符')
+                      table = pq.read_table(path, page_checksum_verification=True)
+                      if (table.column_names != columns or table.num_rows != item['rows']
+                              or table.num_rows != item['expected_rows']
+                              or table['order_book_id'].unique().to_pylist() != [item['contract']]
+                              or len(table['trading_date'].unique()) != item['trading_days']):
+                          sys.exit('文件结构、品种或行数不符')
+                      total += table.num_rows
+                      del table
+                  if names or total != data['totals']['rows']:
+                      sys.exit('文件集合或总行数不符')
+                  print(f"已核验 {len(data['files'])} 个品种，{total:,} 根分钟线")
+          except Exception as error:
+              # 公开日志中不输出请求、签名地址和行情。
+              status = getattr(getattr(error, 'response', None), 'status_code', '')
+              sys.exit(f'{stage}失败 {type(error).__name__} {status}')
+          PY
